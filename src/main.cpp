@@ -1,4 +1,6 @@
 // === Standard library headers ============================================
+#include <array>        // std::array<T,N>: fixed-size buffer used for fgets reads from the shell pipe.
+#include <cstdio>       // popen / pclose / fgets: POSIX pipe-to-shell helpers used to run Bash tool calls.
 #include <cstdlib>      // std::getenv: portable wrapper to read OS environment variables.
 #include <filesystem>   // std::filesystem::path / file_size: portable filesystem utilities (C++17).
 #include <format>       // std::format: type-safe printf-style formatting (C++20, akin to Python f-strings).
@@ -51,6 +53,27 @@ constexpr auto kModel          = "anthropic/claude-haiku-4.5"sv;    // Model Ope
                     }}
                 }},
                 {"required", json::array({"file_path"})}                   // Mark file_path as mandatory; json::array(...) disambiguates from object init.
+            }}
+        }}
+    };
+}
+
+// Tool spec for Bash. The model passes a single shell command string; we run it and return merged stdout+stderr.
+[[nodiscard]] json bash_tool_spec() {
+    return {
+        {"type", "function"},
+        {"function", {
+            {"name", "Bash"},
+            {"description", "Execute a shell command and return its combined stdout and stderr output"},  // Be explicit about what's captured so the model knows error text comes back too.
+            {"parameters", {
+                {"type", "object"},
+                {"properties", {
+                    {"command", {
+                        {"type", "string"},
+                        {"description", "The shell command to execute"}
+                    }}
+                }},
+                {"required", json::array({"command"})}
             }}
         }}
     };
@@ -125,6 +148,32 @@ constexpr auto kModel          = "anthropic/claude-haiku-4.5"sv;    // Model Ope
     return file.good();                                                // Check the stream state *after* the write to catch partial-write failures (e.g. disk full).
 }
 
+// Runs `command` through the system shell and returns its merged stdout+stderr as a string.
+// Uses POSIX popen — fine for the Linux runner. We don't expose the exit code separately because any
+// failure message from the command itself ends up in stderr, which we already capture via `2>&1`.
+[[nodiscard]] std::string run_shell_command(std::string_view command) {
+    // Build "<cmd> 2>&1" so a single pipe captures both streams. Shell-level merge is simpler than
+    // wiring up a second pipe with pipe()/fork()/dup2() and gives identical semantics for our purposes.
+    const std::string full_command = std::string{command} + " 2>&1";
+
+    // popen forks /bin/sh -c <full_command> and connects its stdout to us via a read-end FILE*.
+    // Inherits our cwd, env, and file descriptors — which is exactly what the task requires
+    // ("execute the command in the same directory as your program").
+    std::FILE* pipe = ::popen(full_command.c_str(), "r");
+    if (!pipe) {
+        return std::format("Error: failed to spawn shell for command '{}'", command);
+    }
+
+    std::string output;
+    std::array<char, 4096> buffer{};                                              // 4 KiB chunks — pipe-friendly and avoids touching the heap inside the read loop.
+    while (std::fgets(buffer.data(), static_cast<int>(buffer.size()), pipe)) {    // fgets reads up to N-1 bytes or a newline, NUL-terminates the buffer.
+        output.append(buffer.data());                                             // .append on a NUL-terminated C-string copies bytes up to the NUL — handles partial-line reads naturally.
+    }
+
+    ::pclose(pipe);   // Reaps the child and closes the FILE*. We deliberately ignore the exit code: the spec wants the output, and any error text is already in `output`.
+    return output;
+}
+
 // Dispatches one tool_call from the LLM's response to the right handler and returns the result *as text*.
 // In an agent loop we return the result instead of printing it, so it can be appended to the transcript and sent back to the model.
 [[nodiscard]] std::string execute_tool_call(const json& tool_call) {
@@ -149,6 +198,13 @@ constexpr auto kModel          = "anthropic/claude-haiku-4.5"sv;    // Model Ope
             return std::format("Wrote {} bytes to '{}'", content.size(), file_path);
         }
         return std::format("Error: failed to write file '{}'", file_path);
+    }
+
+    if (name == "Bash") {
+        const auto command = args.at("command").get<std::string>();
+        // run_shell_command always returns a string — even an empty one for silent successes (rm, mv, etc.).
+        // We hand that back verbatim so the model sees exactly what the shell printed.
+        return run_shell_command(command);
     }
 
     return std::format("Error: unknown tool '{}'", name);                                // Defensive: model hallucinated a tool we never advertised.
@@ -203,7 +259,7 @@ int main(int argc, char* argv[]) {
     });
 
     // Tools advertised every turn. Built once because the toolset is constant for the whole loop.
-    const json tools = json::array({read_tool_spec(), write_tool_spec()});
+    const json tools = json::array({read_tool_spec(), write_tool_spec(), bash_tool_spec()});
 
     // ─── Agent loop ─────────────────────────────────────────────────────
     // Each iteration: send transcript → get assistant reply → either return final text, or execute tool(s) and continue.
