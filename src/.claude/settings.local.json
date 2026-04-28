@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//d/programiranje/C++/codecrafters-claude-code-cpp/**)",
+      "Bash(codecrafters submit *)"
+    ]
+  }
+}
