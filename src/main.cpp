@@ -56,6 +56,31 @@ constexpr auto kModel          = "anthropic/claude-haiku-4.5"sv;    // Model Ope
     };
 }
 
+// Tool spec for Write. Two required params (file_path + content) — order in "required" is informational only.
+[[nodiscard]] json write_tool_spec() {
+    return {
+        {"type", "function"},
+        {"function", {
+            {"name", "Write"},
+            {"description", "Write content to a file (creates it if missing, overwrites if it exists)"},  // Be explicit about overwrite semantics so the model doesn't hesitate.
+            {"parameters", {
+                {"type", "object"},
+                {"properties", {
+                    {"file_path", {
+                        {"type", "string"},
+                        {"description", "The path of the file to write to"}
+                    }},
+                    {"content", {
+                        {"type", "string"},
+                        {"description", "The content to write to the file"}
+                    }}
+                }},
+                {"required", json::array({"file_path", "content"})}        // Both args mandatory — no point creating a file with no content target.
+            }}
+        }}
+    };
+}
+
 // Reads the entire file at `path` into a std::string. Returns nullopt on open failure (missing file, no permission, etc.).
 // Uses filesystem::file_size to pre-size the buffer so we allocate exactly once instead of growing repeatedly.
 [[nodiscard]] std::optional<std::string> read_file(const std::filesystem::path& path) {
@@ -78,6 +103,28 @@ constexpr auto kModel          = "anthropic/claude-haiku-4.5"sv;    // Model Ope
     return contents;
 }
 
+// Writes `content` to `path`, creating any missing parent directories. Returns false on any I/O failure
+// so the caller can surface a structured error to the model instead of crashing.
+[[nodiscard]] bool write_file(const std::filesystem::path& path, std::string_view content) {
+    if (const auto parent = path.parent_path(); !parent.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(parent, ec);              // No-op if the directory already exists; ignores spurious errors via ec.
+        if (ec) {
+            return false;                                              // Refuse to silently write to the wrong place if mkdir genuinely failed.
+        }
+    }
+
+    // std::ios::trunc gives us "create-or-overwrite" semantics in one call (default for ofstream, but explicit > implicit).
+    // Binary mode keeps the bytes we write byte-identical to what the model produced — no \n → \r\n translation on Windows.
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file) {
+        return false;                                                  // Open failed — permissions, read-only filesystem, etc.
+    }
+
+    file.write(content.data(), static_cast<std::streamsize>(content.size()));  // Single write() — content is already in memory, no need to chunk.
+    return file.good();                                                // Check the stream state *after* the write to catch partial-write failures (e.g. disk full).
+}
+
 // Dispatches one tool_call from the LLM's response to the right handler and returns the result *as text*.
 // In an agent loop we return the result instead of printing it, so it can be appended to the transcript and sent back to the model.
 [[nodiscard]] std::string execute_tool_call(const json& tool_call) {
@@ -92,6 +139,16 @@ constexpr auto kModel          = "anthropic/claude-haiku-4.5"sv;    // Model Ope
         }
         // Surface failure to the model rather than crashing — the model can read the error and decide how to recover.
         return std::format("Error: failed to read file '{}'", file_path);
+    }
+
+    if (name == "Write") {
+        const auto file_path = args.at("file_path").get<std::string>();
+        const auto content   = args.at("content").get<std::string>();
+        if (write_file(file_path, content)) {
+            // Short, machine-readable success string — the model uses this to confirm the write before responding to the user.
+            return std::format("Wrote {} bytes to '{}'", content.size(), file_path);
+        }
+        return std::format("Error: failed to write file '{}'", file_path);
     }
 
     return std::format("Error: unknown tool '{}'", name);                                // Defensive: model hallucinated a tool we never advertised.
@@ -146,7 +203,7 @@ int main(int argc, char* argv[]) {
     });
 
     // Tools advertised every turn. Built once because the toolset is constant for the whole loop.
-    const json tools = json::array({read_tool_spec()});
+    const json tools = json::array({read_tool_spec(), write_tool_spec()});
 
     // ─── Agent loop ─────────────────────────────────────────────────────
     // Each iteration: send transcript → get assistant reply → either return final text, or execute tool(s) and continue.
